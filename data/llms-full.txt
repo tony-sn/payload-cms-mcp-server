@@ -194,12 +194,12 @@ Source: https://payloadcms.com/docs/getting-started/installation
 Payload requires the following software:
 
 - Any JavaScript package manager (pnpm, npm, or yarn 2+ - pnpm is preferred, yarn 1.x is not supported)
-- Node.js version `^22.23.4 || >=24.22.1`
+- Node.js version `^22.23.5 || ^24.22.3 || >=26.13.1`
 - Next.js (one of the following version ranges):
   - `15.2.9` - `15.2.x`
   - `15.3.9` - `15.3.x`
   - `15.4.11` - `15.4.x`
-  - `16.2.6`+
+  - `16.4.5`+ (below `17.0.0`)
 - Any [compatible database](/docs/v3/database/overview.md) (MongoDB, Postgres or SQLite)
 
 > **Important:** Before proceeding any further, please ensure that you have the
@@ -3398,11 +3398,9 @@ export async function down({ payload, req }: MigrateDownArgs): Promise<void> {
 
 ## Using Transactions
 
-When migrations are run, each migration is performed in a new [transaction](/docs/v3/database/transactions.md) for you. All
-you need to do is pass the `req` object to any [Local API](/docs/v3/local-api/overview.md) or direct database calls, such as
-`payload.db.updateMany()`, to make database changes inside the transaction. Assuming no errors were thrown, the transaction is committed
-after your `up` or `down` function runs. If the migration errors at any point or fails to commit, it is caught and the
-transaction gets aborted. This way no change is made to the database if the migration fails.
+When your database adapter supports transactions and they are enabled, each migration is performed in a new [transaction](/docs/v3/database/transactions.md). Pass `req` to [Local API](/docs/v3/local-api/overview.md) or direct database calls, such as `payload.db.updateMany()`, to include them in that transaction. The transaction is committed after your `up` or `down` function succeeds, or rolled back if it fails.
+
+With transactions disabled, migration changes are not automatically rolled back on failure. Earlier changes can persist even if a later step fails. This is the default for SQLite; keep SQLite transactions disabled because enabling them can cause locking issues.
 
 ### Using database directly with the transaction
 
@@ -3436,7 +3434,7 @@ export async function up({ db, payload, req }: MigrateUpArgs): Promise<void> {
 
 ### SQLite:
 
-In SQLite, transactions are disabled by default. [More](/docs/v3/database/transactions.md).
+SQLite transactions are disabled by default and should remain disabled because enabling them can cause locking issues. With this default, migration changes are not automatically rolled back on failure. [More about transactions](/docs/v3/database/transactions.md).
 
 ```ts
 import { type MigrateUpArgs, sql } from '@payloadcms/db-sqlite'
@@ -3659,9 +3657,11 @@ This is an easy oversight, so be mindful of any environment-specific logic in yo
 
 Source: https://payloadcms.com/docs/database/transactions
 
-Database transactions allow your application to make a series of database changes in an all-or-nothing commit. Consider an HTTP request that creates a new **Order** and has an `afterChange` hook to update the stock count of related **Items**. If an error occurs when updating an **Item** and an HTTP error is returned to the user, you would not want the new **Order** to be persisted or any other items to be changed either. This kind of interaction with the database is handled seamlessly with transactions.
+Database transactions allow your application to make a series of database changes in an all-or-nothing commit. Consider an HTTP request that creates a new **Order** and has an `afterChange` hook to update the stock count of related **Items**. If an error occurs when updating an **Item** and an HTTP error is returned to the user, you would not want the new **Order** to be persisted or any other items to be changed either. When transactions are enabled, Payload can roll back these related database changes together.
 
-By default, Payload will use transactions for all data changing operations, as long as it is supported by the configured database. Database changes are contained within all Payload operations and any errors thrown will result in all changes being rolled back without being committed. When transactions are not supported by the database, Payload will continue to operate as expected without them.
+Payload uses transactions by default for data-changing operations with Postgres and with MongoDB when connected to a replica set, unless transactions are disabled in the adapter configuration. When a Payload operation starts a transaction, its database changes are committed on success or rolled back on failure. Nested operations share that transaction when you pass `req`.
+
+When transactions are disabled or unavailable, Payload continues to operate, but related operations do not have an all-or-nothing guarantee. If a later operation fails, earlier database changes can persist.
 
 > **Note:**
 >
@@ -3669,14 +3669,14 @@ By default, Payload will use transactions for all data changing operations, as l
 
 > **Note:**
 >
-> Transactions in SQLite are disabled by default. You need to pass `transactionOptions: {}` to enable them.
+> SQLite transactions are disabled by default (`transactionOptions: false`). Leave this option unset or set to `false`. Transactions with the SQLite adapter are not fully supported or recommended because enabling them can cause database locking issues. Do not enable them as a general setup step or to make nested hook operations atomic.
 
-The initial request made to Payload will begin a new transaction and attach it to the `req.transactionID`. If you have a `hook` that interacts with the database, you can opt in to using the same transaction by passing the `req` in the arguments. For example:
+When transactions are enabled, a data-changing Payload operation begins a transaction and attaches its identifier to `req.transactionID`. Pass `req` to nested database operations in hooks so they share the active transaction. Passing `req` is also recommended when transactions are disabled because it preserves request context, but it does not enable transactions or provide rollback across operations. For example:
 
 ```ts
 const afterChange: CollectionAfterChangeHook = async ({ req }) => {
-  // because req.transactionID is assigned from Payload and passed through,
-  // my-slug will only persist if the entire request is successful
+  // Share the parent operation's transaction, if active.
+  // Without a transaction, this write is not rolled back if the parent fails.
   await req.payload.create({
     req,
     collection: 'my-slug',
@@ -3718,9 +3718,11 @@ const afterChange: CollectionAfterChangeHook = async ({ req }) => {
 
 When writing your own scripts or custom endpoints, you may wish to have direct control over transactions. This is useful for interacting with your database outside of Payload's Local API.
 
+Direct transaction control requires an adapter with transactions enabled. Keep SQLite transactions disabled; calling these methods does not enable them.
+
 The following functions can be used for managing transactions:
 
-- `payload.db.beginTransaction` - Starts a new session and returns a transaction ID for use in other Payload Local API calls.
+- `payload.db.beginTransaction` - Starts a new transaction and returns its ID for use in other Payload Local API calls, or `null` when transactions are disabled.
 - `payload.db.commitTransaction` - Takes the identifier for the transaction, finalizes any changes.
 - `payload.db.rollbackTransaction` - Takes the identifier for the transaction, discards any changes.
 
@@ -3736,6 +3738,10 @@ const standalonePayloadScript = async () => {
   await payload.init({ config })
 
   const transactionID = await payload.db.beginTransaction()
+
+  if (transactionID == null) {
+    throw new Error('This operation requires transactions to be enabled')
+  }
 
   try {
     // Make an update using the Local API
@@ -3760,6 +3766,7 @@ const standalonePayloadScript = async () => {
   } catch (error) {
     // Rollback the transaction
     await payload.db.rollbackTransaction(transactionID)
+    throw error
   }
 }
 
@@ -3768,7 +3775,7 @@ standalonePayloadScript()
 
 ## Disabling Transactions
 
-If you wish to disable transactions entirely, you can do so by passing `false` as the `transactionOptions` in your database adapter configuration. All the official Payload database adapters support this option.
+If you wish to disable transactions entirely, you can do so by passing `false` as the `transactionOptions` in your database adapter configuration. All the official Payload database adapters support this option. This is already the default for SQLite; you do not need to add it to your SQLite configuration.
 
 In addition to allowing database transactions to be disabled at the adapter level. You can prevent Payload from using a transaction in direct calls to the Local API by adding `disableTransaction: true` to the args. For example:
 
@@ -4326,27 +4333,33 @@ export default buildConfig({
 })
 ```
 
+## Transactions
+
+Transactions are disabled by default (`transactionOptions: false`). Leave `transactionOptions` unset or set to `false`. Transactions with the SQLite adapter are not fully supported or recommended because enabling them can cause database locking issues.
+
+Continue to pass `req` to nested Payload operations to preserve request context. With transactions disabled, these operations do not share an atomic commit or rollback: if a later operation fails, earlier writes can persist. Passing `req` does not enable transactions. See [Transactions](/docs/v3/database/transactions.md) for details.
+
 ## Options
 
-| Option                     | Description                                                                                                                                                                      |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `client` \*                | [Client connection options](https://orm.drizzle.team/docs/get-started-sqlite#turso) that will be passed to `createClient` from `@libsql/client`.                                 |
-| `push`                     | Disable Drizzle's [`db push`](https://orm.drizzle.team/kit-docs/overview#prototyping-with-db-push) in development mode. By default, `push` is enabled for development mode only. |
-| `migrationDir`             | Customize the directory that migrations are stored.                                                                                                                              |
-| `logger`                   | The instance of the logger to be passed to drizzle. By default Payload's will be used.                                                                                           |
-| `idType`                   | A string of 'number', or 'uuid' that is used for the data type given to id columns.                                                                                              |
-| `transactionOptions`       | A SQLiteTransactionConfig object for transactions, or set to `false` to disable using transactions. [More details](https://orm.drizzle.team/docs/transactions)                   |
-| `localesSuffix`            | A string appended to the end of table names for storing localized fields. Default is '\_locales'.                                                                                |
-| `relationshipsSuffix`      | A string appended to the end of table names for storing relationships. Default is '\_rels'.                                                                                      |
-| `versionsSuffix`           | A string appended to the end of table names for storing versions. Defaults to '\_v'.                                                                                             |
-| `beforeSchemaInit`         | Drizzle schema hook. Runs before the schema is built. [More Details](#beforeschemainit)                                                                                          |
-| `afterSchemaInit`          | Drizzle schema hook. Runs after the schema is built. [More Details](#afterschemainit)                                                                                            |
-| `generateSchemaOutputFile` | Override generated schema from `payload generate:db-schema` file path. Defaults to `{CWD}/src/payload-generated.schema.ts`                                                       |
-| `autoIncrement`            | Pass `true` to enable SQLite [AUTOINCREMENT](https://www.sqlite.org/autoinc.html) for primary keys to ensure the same ID cannot be reused from deleted rows                      |
-| `allowIDOnCreate`          | Set to `true` to use the `id` passed in data on the create API operations without using a custom ID field.                                                                       |
-| `blocksAsJSON`             | Store blocks as a JSON column instead of using the relational structure which can improve performance with a large amount of blocks                                              |
-| `busyTimeout`              | Maximum time in milliseconds to wait when the database is locked. Default is `0`.                                                                                                |
-| `wal`                      | Enable Write-Ahead Logging (WAL) mode for improved performance and concurrency. [More Details](#wal-mode)                                                                        |
+| Option                     | Description                                                                                                                                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `client` \*                | [Client connection options](https://orm.drizzle.team/docs/get-started-sqlite#turso) that will be passed to `createClient` from `@libsql/client`.                                                       |
+| `push`                     | Disable Drizzle's [`db push`](https://orm.drizzle.team/kit-docs/overview#prototyping-with-db-push) in development mode. By default, `push` is enabled for development mode only.                       |
+| `migrationDir`             | Customize the directory that migrations are stored.                                                                                                                                                    |
+| `logger`                   | The instance of the logger to be passed to drizzle. By default Payload's will be used.                                                                                                                 |
+| `idType`                   | A string of 'number', or 'uuid' that is used for the data type given to id columns.                                                                                                                    |
+| `transactionOptions`       | Defaults to `false`, which disables transactions. Leave unset or set to `false`; enabling transactions is not recommended because it can cause database locking issues. [More details](/docs/v3/database/transactions.md) |
+| `localesSuffix`            | A string appended to the end of table names for storing localized fields. Default is '\_locales'.                                                                                                      |
+| `relationshipsSuffix`      | A string appended to the end of table names for storing relationships. Default is '\_rels'.                                                                                                            |
+| `versionsSuffix`           | A string appended to the end of table names for storing versions. Defaults to '\_v'.                                                                                                                   |
+| `beforeSchemaInit`         | Drizzle schema hook. Runs before the schema is built. [More Details](#beforeschemainit)                                                                                                                |
+| `afterSchemaInit`          | Drizzle schema hook. Runs after the schema is built. [More Details](#afterschemainit)                                                                                                                  |
+| `generateSchemaOutputFile` | Override generated schema from `payload generate:db-schema` file path. Defaults to `{CWD}/src/payload-generated.schema.ts`                                                                             |
+| `autoIncrement`            | Pass `true` to enable SQLite [AUTOINCREMENT](https://www.sqlite.org/autoinc.html) for primary keys to ensure the same ID cannot be reused from deleted rows                                            |
+| `allowIDOnCreate`          | Set to `true` to use the `id` passed in data on the create API operations without using a custom ID field.                                                                                             |
+| `blocksAsJSON`             | Store blocks as a JSON column instead of using the relational structure which can improve performance with a large amount of blocks                                                                    |
+| `busyTimeout`              | Maximum time in milliseconds to wait when the database is locked. Default is `0`.                                                                                                                      |
+| `wal`                      | Enable Write-Ahead Logging (WAL) mode for improved performance and concurrency. [More Details](#wal-mode)                                                                                              |
 
 ## Access to Drizzle
 
@@ -12906,7 +12919,9 @@ _There are more options available on an operation by operation basis outlined be
 
 ## Transactions
 
-When your database uses transactions you need to thread req through to all local operations. Postgres uses transactions and MongoDB uses transactions when you are using replica sets. Passing req without transactions is still recommended.
+Pass `req` to nested Local API operations so they share the active transaction, if any. Postgres and MongoDB with replica sets use transactions by default unless disabled in the adapter configuration.
+
+SQLite transactions are disabled by default and should remain disabled because enabling them can cause locking issues. Passing `req` is still recommended to preserve request context, but it does not enable transactions or provide atomicity or rollback across operations when transactions are disabled. See [Transactions](/docs/v3/database/transactions.md) for details.
 
 ```js
 const post = await payload.find({
@@ -28248,7 +28263,7 @@ const editorState: TypedEditorState<
 > = {
   root: {
     type: 'root',
-    direction: 'ltr',
+    direction: null,
     format: '',
     indent: 0,
     version: 1,
@@ -28265,7 +28280,7 @@ const editorState: TypedEditorState<
             version: 1,
           },
         ],
-        direction: 'ltr',
+        direction: null,
         format: '',
         indent: 0,
         type: 'paragraph',
@@ -28285,7 +28300,7 @@ import type { DefaultTypedEditorState } from '@payloadcms/richtext-lexical'
 const editorState: DefaultTypedEditorState = {
   root: {
     type: 'root',
-    direction: 'ltr',
+    direction: null,
     format: '',
     indent: 0,
     version: 1,
@@ -28302,7 +28317,7 @@ const editorState: DefaultTypedEditorState = {
             version: 1,
           },
         ],
-        direction: 'ltr',
+        direction: null,
         format: '',
         indent: 0,
         type: 'paragraph',
@@ -37780,6 +37795,16 @@ Then, you could configure two different runner strategies:
 ## Executing jobs
 
 As mentioned above, you can queue jobs, but the jobs won't run unless a worker picks up your jobs and runs them. This can be done in four ways:
+
+### Multiple workers on the same queue
+
+The built-in MongoDB, PostgreSQL, Vercel Postgres, SQLite, and D1 adapters claim jobs conditionally, so competing runners only execute jobs they successfully claimed. This applies to queue runs and `runByID`, including when `jobs.runHooks` or `jobs.depth` is enabled. All workers must use a version containing this fix before relying on concurrent execution; an older worker can still claim a job incorrectly.
+
+Hooks retain their document transition and population behavior. A hook that sets `processing` to `false` can decline a claim; Payload keeps the reservation until the hook update finishes, then releases it. Avoid resetting a running job's `processing` field through a separate database or Local API operation, as that makes the job available to other runners.
+
+Custom database adapters must provide an atomic `updateJobs` implementation to offer the same guarantee. The optional v3 fallback remains available for compatibility, but does not make concurrent claims safe; use one runner with those adapters.
+
+Atomic claiming does not provide exactly-once external side effects. A task may run again after a retry, and a crashed worker can leave a job marked as processing. Make external writes idempotent, and only reset an abandoned claim after confirming its worker has stopped.
 
 ### Bin script (Recommended for Dedicated Servers)
 
@@ -48073,7 +48098,7 @@ Dockerfile
 # Dockerfile
 # From https://github.com/vercel/next.js/blob/canary/examples/with-docker/Dockerfile
 
-FROM node:22.23.4-alpine AS base
+FROM node:22.23.5-alpine AS base
 
 # Install dependencies only when needed
 FROM base AS deps
@@ -48151,7 +48176,7 @@ version: '3'
 
 services:
   payload:
-    image: node:22.23.4-alpine
+    image: node:22.23.5-alpine
     ports:
       - '3000:3000'
     volumes:

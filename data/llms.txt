@@ -28,7 +28,7 @@
 
 - [Database](https://payloadcms.com/docs/v3/database/overview.md): With Payload, you bring your own database and own your data. You have full control.
 - [Migrations](https://payloadcms.com/docs/v3/database/migrations.md): Payload features first-party database migrations all done in TypeScript.
-- [Transactions](https://payloadcms.com/docs/v3/database/transactions.md): Database transactions are fully supported within Payload.
+- [Transactions](https://payloadcms.com/docs/v3/database/transactions.md): How Payload uses database transactions with supported database adapters.
 - [Indexes](https://payloadcms.com/docs/v3/database/indexes.md): Index fields to produce faster queries.
 - [MongoDB](https://payloadcms.com/docs/v3/database/mongodb.md): Payload has supported MongoDB natively since we started. The flexible nature of MongoDB lends itself well to Payload's powerful fields.
 - [Postgres](https://payloadcms.com/docs/v3/database/postgres.md): Payload supports Postgres through an officially supported Drizzle Database Adapter.
