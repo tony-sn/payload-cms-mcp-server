@@ -11390,7 +11390,7 @@ There are four main types of Hooks in Payload:
 
 ## Root Hooks
 
-Root Hooks are not associated with any specific Collection, Global, or Field. They are useful for globally-oriented side effects, such as when an error occurs at the application level.
+Root Hooks are not associated with any specific Collection, Global, or Field. They are useful for globally-oriented side effects, such as when an error occurs at the application level, or when Payload starts or reloads its config.
 
 To add Root Hooks, use the `hooks` property in your [Payload Config](/docs/v3/configuration/overview.md):
 
@@ -11409,9 +11409,11 @@ export default buildConfig({
 
 The following options are available:
 
-| Option           | Description                                            |
-| ---------------- | ------------------------------------------------------ |
-| **`afterError`** | Runs after an error occurs in the Payload application. |
+| Option               | Description                                                           |
+| -------------------- | --------------------------------------------------------------------- |
+| **`afterError`**     | Runs after an error occurs in the Payload application.                |
+| **`afterInit`**      | Runs after Payload initializes, right after `onInit`.                 |
+| **`afterHotReload`** | Runs in development after the config changed and Payload reloaded it. |
 
 ### afterError
 
@@ -11442,6 +11444,48 @@ The following arguments are provided to the `afterError` Hook:
 | **`req`**           | The `PayloadRequest` object that extends [Web Request](https://developer.mozilla.org/en-US/docs/Web/API/Request). Contains currently authenticated `user` and the Local API instance `payload`. |
 | **`collection`**    | The [Collection](/docs/v3/configuration/collections.md) in which this Hook is running against. This will be `undefined` if the hook is executed from a non-collection endpoint or GraphQL.               |
 | **`result`**        | The formatted error result object, available if the hook is executed from a REST context.                                                                                                       |
+
+### afterInit
+
+The `afterInit` Hook runs once Payload has initialized, right after [`onInit`](/docs/v3/configuration/overview.md). Unlike `onInit`, it is an array, so plugins can add their own hooks without wrapping the existing ones.
+
+Like `onInit`, it is skipped when Payload is initialized with `disableOnInit: true`. The migration and `generate:db-schema` commands do this, so `afterInit` does not run for them.
+
+```ts
+import { buildConfig } from 'payload'
+
+export default buildConfig({
+  // ...
+  hooks: {
+    afterInit: [
+      async ({ payload }) => {
+        // Do something
+      },
+    ],
+  },
+})
+```
+
+### afterHotReload
+
+The `afterHotReload` Hook runs in development whenever you change your config and Payload reloads it. It does not run on startup, so use `afterInit` as well if you need both. This is useful for keeping files that are derived from your config up to date while you work.
+
+```ts
+import { buildConfig } from 'payload'
+
+export default buildConfig({
+  // ...
+  hooks: {
+    afterHotReload: [
+      async ({ payload }) => {
+        // payload.config is the reloaded config
+      },
+    ],
+  },
+})
+```
+
+The reload waits for this hook before it serves the next request, so keep it fast. For heavy work, start a child process with `payload.bin()` or don't await your work.
 
 ## Awaited vs. non-blocking hooks
 
@@ -31372,6 +31416,56 @@ export const MyClientFeature = createClientFeature({
 | **`onSelect`** | A function which is called when the slash menu item is selected.                                                                                                                                                                                                                  |
 | **`keywords`** | Keywords are used to match the item for different texts typed after the '/'. E.g. you might want to show a horizontal rule item if you type both /hr, /separator, /horizontal etc. In addition to the keywords, the label and key will be used to find the right slash menu item. |
 
+### Dynamic Slash Menu groups
+
+Static items only appear when the text typed after the `/` matches their label, key or keywords. If an item depends on the typed text itself, use `dynamicGroups` instead. This example offers a "3x4 Grid" item when you type `/3x4`:
+
+```ts
+'use client'
+
+import { createClientFeature } from '@payloadcms/richtext-lexical/client'
+import { INSERT_GRID_COMMAND } from './plugin'
+import { GridIcon } from './icon'
+
+export const GridClientFeature = createClientFeature({
+  slashMenu: {
+    dynamicGroups: ({ queryString }) => {
+      const match = queryString.match(/^(\d+)x(\d+)$/)
+      if (!match) {
+        return []
+      }
+
+      const [, rows, columns] = match
+
+      return [
+        {
+          items: [
+            {
+              Icon: GridIcon,
+              key: `grid-${rows}x${columns}`,
+              label: `${rows}x${columns} Grid`,
+              onSelect: ({ editor }) => {
+                editor.dispatchCommand(INSERT_GRID_COMMAND, {
+                  columns: Number(columns),
+                  rows: Number(rows),
+                })
+              },
+            },
+          ],
+          key: 'grid',
+          label: 'Grid',
+        },
+      ]
+    },
+  },
+})
+```
+
+- The function runs when the slash menu opens and again on every keystroke. It receives the text typed after the `/` (an empty string for a bare `/`) and the `editor`, which you can use to read the current selection.
+- The items it returns are not filtered by the typed text. Your function decides which items to return.
+- Items from a group whose `key` matches an existing group are added to that group. Other groups are added after the static ones. Groups without items are hidden.
+- The function must be synchronous, and every item `key` must be unique. If it throws, the error is logged to the console and its groups are skipped.
+
 ### Markdown Transformers#client-feature-markdown-transformers
 
 The Client Feature, just like the Server Feature, allows you to add markdown transformers. Markdown transformers on the client are used to create new nodes when a certain markdown pattern is typed in the editor.
@@ -33946,6 +34040,10 @@ The `create` function uses a `data` check instead since there is no existing doc
 Payload provides for an ability to schedule publishing / unpublishing events in the future, which can be helpful if you need to set certain documents to "go live" at a given date in the future, or, vice versa, revert to a draft state after a certain time has passed.
 
 You can enable this functionality on both collections and globals via the `versions.drafts.schedulePublish: true` property.
+
+The scheduling time picker disables past dates and times in the selected timezone, including when the browser is on a different calendar day.
+
+The Admin Panel rejects duplicate pending events for the same document or global, action, time, and locale. Creating scheduled events requires permission to publish the target document or global.
 
 > **Important:** if you are going to enable scheduled publish / unpublish, you
 > need to make sure your Payload app is set up to process
